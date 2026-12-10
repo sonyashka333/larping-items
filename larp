@@ -157,6 +157,34 @@ end
 
 -- ===== вкладка скина =====
 
+local HttpService = game:GetService("HttpService")
+local name_cache = {} -- lower(ник) -> UserId
+
+local function get_http_request()
+    return (syn and syn.request) or (http and http.request) or http_request or request
+end
+
+-- запасной поиск ника через users.roblox.com (нужна http-функция инжектора)
+local function lookup_user_id_http(name)
+    local req = get_http_request()
+    if not req then return nil, "у инжектора нет http-функции" end
+
+    local ok, res = pcall(req, {
+        Url = "https://users.roblox.com/v1/usernames/users",
+        Method = "POST",
+        Headers = { ["Content-Type"] = "application/json" },
+        Body = HttpService:JSONEncode({ usernames = { name }, excludeBannedUsers = false }),
+    })
+    if not ok or type(res) ~= "table" or not res.Body then
+        return nil, "http-запрос не прошёл"
+    end
+
+    local ok2, data = pcall(function() return HttpService:JSONDecode(res.Body) end)
+    local entry = ok2 and type(data) == "table" and data.data and data.data[1]
+    if entry and entry.id then return entry.id end
+    return nil, "ник не найден"
+end
+
 local function resolve_user_id(text)
     text = text:match("^%s*(.-)%s*$")
     if text == "" then return nil, "пустой ввод" end
@@ -172,9 +200,20 @@ local function resolve_user_id(text)
         end
     end
 
+    if name_cache[lower] then return name_cache[lower] end
+
     local ok, id = pcall(function() return Players:GetUserIdFromNameAsync(text) end)
-    if ok and id then return id end
-    return nil, "игрок не найден: " .. text
+    if ok and id then
+        name_cache[lower] = id
+        return id
+    end
+
+    local http_id, http_err = lookup_user_id_http(text)
+    if http_id then
+        name_cache[lower] = http_id
+        return http_id
+    end
+    return nil, "ник не найден: " .. text .. " (" .. tostring(http_err) .. ")"
 end
 
 local function find_player_by_user_id(user_id)
@@ -248,7 +287,12 @@ end
 
 local function apply_skin(char, user_id)
     if skin_method == "clone" then
-        return apply_skin_clone(char, user_id)
+        local ok, err = apply_skin_clone(char, user_id)
+        if ok or find_player_by_user_id(user_id) then return ok, err end
+        -- игрока нет на сервере: клонировать не с кого, берём Description
+        local ok2, err2 = apply_skin_description(char, user_id)
+        if ok2 then return true, "игрока нет на сервере, применён Description" end
+        return false, tostring(err2)
     end
     local ok, err = apply_skin_description(char, user_id)
     if ok then return true end
@@ -452,12 +496,18 @@ skin_btn.MouseButton1Click:Connect(function()
     if busy then set_status("Занято, подожди") return end
     local char = local_player.Character
     if not char then set_status("Персонаж не загружен") return end
-    local user_id, rerr = resolve_user_id(user_box.Text)
-    if not user_id then set_status(rerr) return end
+    local query = user_box.Text
 
     busy = true
-    set_status("Применяю скин...")
+    set_status("Ищу игрока...")
     task.spawn(function()
+        local user_id, rerr = resolve_user_id(query)
+        if not user_id then
+            set_status(tostring(rerr))
+            busy = false
+            return
+        end
+        set_status("Применяю скин " .. user_id .. "...")
         local ok, err = apply_skin(char, user_id)
         if ok then current_skin_id = user_id end
         local msg = ok and ("Скин " .. user_id .. " надет") or ("Ошибка: " .. tostring(err))
