@@ -12,7 +12,8 @@ local TOGGLE_KEY = Enum.KeyCode.RightControl
 local applied_ids = {}        -- ID со вкладки аксессуаров
 local applied_instances = {}  -- надетые инстансы со вкладки аксессуаров
 local current_skin_id = nil   -- UserId выбранного скина (nil = не выбран)
-local skin_method = "description" -- "description" | "clone"
+local skin_method = "api" -- "api" | "description" | "clone"
+local skin_instances = {}   -- инстансы, надетые методом "api"
 local busy = false
 
 -- ===== аксессуары: загрузка и разбор ассета =====
@@ -108,7 +109,8 @@ end
 
 -- ===== вкладка аксессуаров: применение =====
 
-local function wear(char, id)
+local function wear(char, id, track)
+    track = track or applied_instances
     local hum = char:FindFirstChildOfClass("Humanoid")
     if not hum then return false, "нет Humanoid" end
 
@@ -117,6 +119,15 @@ local function wear(char, id)
 
     local item = find_wearable(root)
     if not item then
+        -- лицо (Face) приходит как Decal: переносим текстуру на свою голову
+        local decal = root:IsA("Decal") and root or root:FindFirstChildWhichIsA("Decal", true)
+        local head = char:FindFirstChild("Head")
+        local my_face = head and head:FindFirstChildOfClass("Decal")
+        if decal and my_face then
+            my_face.Texture = decal.Texture
+            root:Destroy()
+            return true
+        end
         root:Destroy()
         return false, "в " .. id .. " нет аксессуара/одежды"
     end
@@ -133,7 +144,7 @@ local function wear(char, id)
         item.Parent = char
     end
 
-    applied_instances[#applied_instances + 1] = item
+    track[#track + 1] = item
     return true
 end
 
@@ -183,6 +194,23 @@ local function lookup_user_id_http(name)
     local entry = ok2 and type(data) == "table" and data.data and data.data[1]
     if entry and entry.id then return entry.id end
     return nil, "ник не найден"
+end
+
+local function http_get_json(url)
+    local req = get_http_request()
+    if not req then return nil, "у инжектора нет http-функции" end
+
+    local ok, res = pcall(req, { Url = url, Method = "GET" })
+    if not ok or type(res) ~= "table" then
+        return nil, "http-запрос не прошёл: " .. tostring(res)
+    end
+    if res.StatusCode and res.StatusCode ~= 200 then
+        return nil, "HTTP " .. tostring(res.StatusCode)
+    end
+
+    local ok2, data = pcall(function() return HttpService:JSONDecode(res.Body) end)
+    if not ok2 or type(data) ~= "table" then return nil, "ответ не JSON" end
+    return data
 end
 
 local function resolve_user_id(text)
@@ -285,20 +313,94 @@ local function apply_skin_clone(char, user_id)
     return true
 end
 
-local function apply_skin(char, user_id)
-    if skin_method == "clone" then
-        local ok, err = apply_skin_clone(char, user_id)
-        if ok or find_player_by_user_id(user_id) then return ok, err end
-        -- игрока нет на сервере: клонировать не с кого, берём Description
-        local ok2, err2 = apply_skin_description(char, user_id)
-        if ok2 then return true, "игрока нет на сервере, применён Description" end
-        return false, tostring(err2)
+-- метод 3: список вещей игрока через avatar.roblox.com (не требует игрока на сервере и ApplyDescription)
+-- части тела (Head/Torso/руки/ноги), анимации, размеры не применяются
+local SKIP_ASSET_TYPES = {
+    Head = true, Torso = true, RightArm = true, LeftArm = true, LeftLeg = true, RightLeg = true,
+    DynamicHead = true, EmoteAnimation = true, ClimbAnimation = true, DeathAnimation = true,
+    FallAnimation = true, IdleAnimation = true, JumpAnimation = true, RunAnimation = true,
+    SwimAnimation = true, WalkAnimation = true, PoseAnimation = true, MoodAnimation = true,
+}
+
+local function apply_skin_api(char, user_id)
+    local data, err = http_get_json(("https://avatar.roblox.com/v1/users/%d/avatar"):format(user_id))
+    if not data then return false, err end
+    if type(data.assets) ~= "table" then return false, "в ответе нет списка assets" end
+
+    for _, inst in ipairs(skin_instances) do
+        pcall(function() inst:Destroy() end)
     end
-    local ok, err = apply_skin_description(char, user_id)
-    if ok then return true end
-    local ok2, err2 = apply_skin_clone(char, user_id)
-    if ok2 then return true, "Description не прошёл, применён клон (" .. tostring(err) .. ")" end
-    return false, tostring(err) .. " | клон: " .. tostring(err2)
+    table.clear(skin_instances)
+
+    for _, child in ipairs(char:GetChildren()) do
+        for _, class_name in ipairs(STRIP_CLASSES) do
+            if child:IsA(class_name) then
+                pcall(function() child:Destroy() end)
+                break
+            end
+        end
+    end
+
+    -- цвета тела (поля ответа заданы по памяти, при несовпадении просто пропускаются)
+    local bc = data.bodyColors
+    if type(bc) == "table" then
+        pcall(function()
+            local colors = Instance.new("BodyColors")
+            local head = BrickColor.new(bc.headColorId or 1001)
+            colors.HeadColor = head
+            colors.TorsoColor = bc.torsoColorId and BrickColor.new(bc.torsoColorId) or head
+            colors.LeftArmColor = bc.leftArmColorId and BrickColor.new(bc.leftArmColorId) or head
+            colors.RightArmColor = bc.rightArmColorId and BrickColor.new(bc.rightArmColorId) or head
+            colors.LeftLegColor = bc.leftLegColorId and BrickColor.new(bc.leftLegColorId) or head
+            colors.RightLegColor = bc.rightLegColorId and BrickColor.new(bc.rightLegColorId) or head
+            colors.Parent = char
+            skin_instances[#skin_instances + 1] = colors
+        end)
+    end
+
+    local worn, skipped, failed, last_err = 0, 0, 0, nil
+    for _, a in ipairs(data.assets) do
+        local type_name = type(a.assetType) == "table" and a.assetType.name or ""
+        if not a.id or SKIP_ASSET_TYPES[type_name] then
+            skipped += 1
+        else
+            local ok, werr = wear(char, tostring(a.id), skin_instances)
+            if ok then worn += 1 else failed += 1; last_err = werr end
+        end
+    end
+
+    if worn == 0 then
+        return false, ("ничего не надето (пропущено %d, ошибок %d%s)"):format(
+            skipped, failed, last_err and (": " .. last_err) or "")
+    end
+    return true, ("надето %d, пропущено %d, ошибок %d%s"):format(
+        worn, skipped, failed, last_err and (" | " .. last_err) or "")
+end
+
+local skin_methods = {
+    api = apply_skin_api,
+    description = apply_skin_description,
+    clone = apply_skin_clone,
+}
+local METHOD_ORDER = { "api", "description", "clone" }
+
+-- пробует выбранный метод, затем остальные по очереди
+local function apply_skin(char, user_id)
+    local order = { skin_method }
+    for _, name in ipairs(METHOD_ORDER) do
+        if name ~= skin_method then order[#order + 1] = name end
+    end
+
+    local errs = {}
+    for i, name in ipairs(order) do
+        local ok, info = skin_methods[name](char, user_id)
+        if ok then
+            if i == 1 then return true, info end
+            return true, ("метод %s не прошёл (%s), применён %s"):format(order[1], table.concat(errs, "; "), name)
+        end
+        errs[#errs + 1] = name .. ": " .. tostring(info)
+    end
+    return false, table.concat(errs, " | ")
 end
 
 -- ===== GUI =====
@@ -459,7 +561,7 @@ Players.PlayerRemoving:Connect(function() task.defer(refresh_player_list) end)
 
 local skin_btn = make_button(page_skin, "Одеть скин", 0, 10, 168, 0.5, -15, 34, Color3.fromRGB(60, 140, 90))
 local restore_btn = make_button(page_skin, "Вернуть мой", 0.5, 5, 168, 0.5, -15, 34, Color3.fromRGB(150, 70, 70))
-local method_btn = make_button(page_skin, "Метод: HumanoidDescription", 0, 10, 208, 1, -20, 26, Color3.fromRGB(55, 55, 70))
+local method_btn = make_button(page_skin, "Метод: API (список вещей игрока)", 0, 10, 208, 1, -20, 26, Color3.fromRGB(55, 55, 70))
 method_btn.TextSize = 12
 
 -- ===== страница: аксессуары =====
@@ -529,7 +631,7 @@ restore_btn.MouseButton1Click:Connect(function()
     set_status("Возвращаю свой скин...")
     task.spawn(function()
         current_skin_id = nil
-        local ok, err = apply_skin_description(char, local_player.UserId)
+        local ok, err = apply_skin(char, local_player.UserId)
         local msg = ok and "Свой скин возвращён" or ("Ошибка: " .. tostring(err))
         if #applied_ids > 0 then
             msg = msg .. " | " .. format_acc_result(apply_all(char))
@@ -539,14 +641,16 @@ restore_btn.MouseButton1Click:Connect(function()
     end)
 end)
 
+local METHOD_LABELS = {
+    api = "Метод: API (список вещей игрока)",
+    description = "Метод: HumanoidDescription",
+    clone = "Метод: клон с живого персонажа",
+}
+
 method_btn.MouseButton1Click:Connect(function()
-    if skin_method == "description" then
-        skin_method = "clone"
-        method_btn.Text = "Метод: клон с живого персонажа"
-    else
-        skin_method = "description"
-        method_btn.Text = "Метод: HumanoidDescription"
-    end
+    local idx = table.find(METHOD_ORDER, skin_method) or 1
+    skin_method = METHOD_ORDER[idx % #METHOD_ORDER + 1]
+    method_btn.Text = METHOD_LABELS[skin_method]
 end)
 
 apply_btn.MouseButton1Click:Connect(function()
