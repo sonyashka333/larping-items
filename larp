@@ -1,0 +1,298 @@
+-- Roblox | Luau | executor (client-side) | Avatar try-on GUI v2 (ручной weld аксессуаров)
+-- Требуется: game:GetObjects
+
+local Players = game:GetService("Players")
+local UserInputService = game:GetService("UserInputService")
+local local_player = Players.LocalPlayer
+
+local CLOTHING_CLASSES = { "Shirt", "Pants", "ShirtGraphic" }
+local TOGGLE_KEY = Enum.KeyCode.RightControl
+
+local applied_ids = {}
+local applied_instances = {}
+
+-- ===== загрузка и разбор ассета =====
+
+local function load_asset(id)
+    local ok, objs = pcall(function()
+        return game:GetObjects("rbxassetid://" .. id)
+    end)
+    if not ok or type(objs) ~= "table" or #objs == 0 then
+        return nil
+    end
+    return objs[1]
+end
+
+local function find_wearable(root)
+    if root:IsA("Accoutrement") then return root end
+    for _, class_name in ipairs(CLOTHING_CLASSES) do
+        if root:IsA(class_name) then return root end
+    end
+    local acc = root:FindFirstChildWhichIsA("Accoutrement", true)
+    if acc then return acc end
+    for _, class_name in ipairs(CLOTHING_CLASSES) do
+        local found = root:FindFirstChildWhichIsA(class_name, true)
+        if found then return found end
+    end
+    return nil
+end
+
+local function parse_ids(text)
+    local ids, seen = {}, {}
+    for num in text:gmatch("%d+") do
+        if #num >= 4 and not seen[num] then
+            seen[num] = true
+            ids[#ids + 1] = num
+        end
+    end
+    return ids
+end
+
+-- ===== ручная посадка аксессуара (weld по Attachment) =====
+
+local function find_char_attachment(char, name)
+    for _, d in ipairs(char:GetDescendants()) do
+        if d:IsA("Attachment") and d.Name == name
+            and d.Parent:IsA("BasePart") and d.Parent.Parent == char then
+            return d
+        end
+    end
+    return nil
+end
+
+local function attach_accessory(char, acc)
+    local handle = acc:FindFirstChild("Handle")
+    if not (handle and handle:IsA("BasePart")) then
+        return false, "у аксессуара нет Handle"
+    end
+
+    handle.Anchored = false
+    handle.CanCollide = false
+    handle.Massless = true
+
+    local old = handle:FindFirstChild("AccessoryWeld")
+    if old then old:Destroy() end
+
+    local weld = Instance.new("Weld")
+    weld.Name = "AccessoryWeld"
+
+    local handle_att = handle:FindFirstChildOfClass("Attachment")
+    if handle_att then
+        local target = find_char_attachment(char, handle_att.Name)
+        if not target then
+            return false, "у персонажа нет крепления " .. handle_att.Name
+        end
+        weld.Part0 = target.Parent
+        weld.Part1 = handle
+        weld.C0 = target.CFrame
+        weld.C1 = handle_att.CFrame
+    else
+        local head = char:FindFirstChild("Head")
+        if not (head and head:IsA("BasePart")) then
+            return false, "нет Head для легаси-аксессуара"
+        end
+        weld.Part0 = head
+        weld.Part1 = handle
+        weld.C0 = CFrame.new(0, head.Size.Y / 2, 0)
+        weld.C1 = acc.AttachmentPoint
+    end
+
+    weld.Parent = handle
+    acc.Parent = char
+    return true
+end
+
+-- ===== применение к персонажу =====
+
+local function wear(char, id)
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    if not hum then return false, "нет Humanoid" end
+
+    local root = load_asset(id)
+    if not root then return false, "GetObjects не загрузил " .. id end
+
+    local item = find_wearable(root)
+    if not item then
+        root:Destroy()
+        return false, "в " .. id .. " нет аксессуара/одежды"
+    end
+
+    if item:IsA("Accoutrement") then
+        local ok, err = attach_accessory(char, item)
+        if not ok then
+            item:Destroy()
+            return false, err
+        end
+    else
+        local old = char:FindFirstChildOfClass(item.ClassName)
+        if old then old:Destroy() end
+        item.Parent = char
+    end
+
+    applied_instances[#applied_instances + 1] = item
+    return true
+end
+
+local function clear_applied()
+    for _, inst in ipairs(applied_instances) do
+        pcall(function() inst:Destroy() end)
+    end
+    table.clear(applied_instances)
+end
+
+local function apply_all(char, set_status)
+    clear_applied()
+    local okc, failc, last_err = 0, 0, nil
+    for _, id in ipairs(applied_ids) do
+        local ok, err = wear(char, id)
+        if ok then okc += 1 else failc += 1; last_err = err end
+    end
+    if set_status then
+        set_status(("Надето: %d, ошибок: %d%s"):format(okc, failc, last_err and (" | " .. last_err) or ""))
+    end
+end
+
+-- ===== GUI =====
+
+local function get_gui_parent()
+    local ok, h = pcall(function() return gethui and gethui() end)
+    if ok and h then return h end
+    return nil
+end
+
+local gui = Instance.new("ScreenGui")
+gui.Name = "AvatarTryOn"
+gui.ResetOnSpawn = false
+gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+
+local parent = get_gui_parent()
+local parented = false
+if parent then parented = pcall(function() gui.Parent = parent end) end
+if not parented then
+    parented = pcall(function() gui.Parent = game:GetService("CoreGui") end)
+end
+if not parented then gui.Parent = local_player:WaitForChild("PlayerGui") end
+
+local frame = Instance.new("Frame")
+frame.Size = UDim2.fromOffset(340, 250)
+frame.Position = UDim2.new(0.5, -170, 0.5, -125)
+frame.BackgroundColor3 = Color3.fromRGB(28, 28, 34)
+frame.BorderSizePixel = 0
+frame.Parent = gui
+Instance.new("UICorner", frame).CornerRadius = UDim.new(0, 8)
+
+local title = Instance.new("TextLabel")
+title.Size = UDim2.new(1, 0, 0, 30)
+title.BackgroundColor3 = Color3.fromRGB(40, 40, 50)
+title.BorderSizePixel = 0
+title.Text = "  Avatar Try-On  (RightCtrl — скрыть)"
+title.TextColor3 = Color3.fromRGB(235, 235, 240)
+title.TextXAlignment = Enum.TextXAlignment.Left
+title.Font = Enum.Font.GothamBold
+title.TextSize = 14
+title.Parent = frame
+Instance.new("UICorner", title).CornerRadius = UDim.new(0, 8)
+
+local box = Instance.new("TextBox")
+box.Size = UDim2.new(1, -20, 0, 120)
+box.Position = UDim2.fromOffset(10, 40)
+box.BackgroundColor3 = Color3.fromRGB(20, 20, 26)
+box.BorderSizePixel = 0
+box.ClearTextOnFocus = false
+box.MultiLine = true
+box.TextWrapped = true
+box.TextXAlignment = Enum.TextXAlignment.Left
+box.TextYAlignment = Enum.TextYAlignment.Top
+box.PlaceholderText = "ID аксессуаров / одежды (через пробел, запятую или с новой строки)"
+box.Text = ""
+box.TextColor3 = Color3.fromRGB(235, 235, 240)
+box.PlaceholderColor3 = Color3.fromRGB(120, 120, 130)
+box.Font = Enum.Font.Code
+box.TextSize = 14
+box.Parent = frame
+Instance.new("UICorner", box).CornerRadius = UDim.new(0, 6)
+
+local function make_button(text, x_scale, x_off, color)
+    local b = Instance.new("TextButton")
+    b.Size = UDim2.new(0.5, -15, 0, 34)
+    b.Position = UDim2.new(x_scale, x_off, 0, 170)
+    b.BackgroundColor3 = color
+    b.BorderSizePixel = 0
+    b.Text = text
+    b.TextColor3 = Color3.new(1, 1, 1)
+    b.Font = Enum.Font.GothamBold
+    b.TextSize = 14
+    b.Parent = frame
+    Instance.new("UICorner", b).CornerRadius = UDim.new(0, 6)
+    return b
+end
+
+local apply_btn = make_button("Применить", 0, 10, Color3.fromRGB(60, 140, 90))
+local clear_btn = make_button("Снять всё", 0.5, 5, Color3.fromRGB(150, 70, 70))
+
+local status = Instance.new("TextLabel")
+status.Size = UDim2.new(1, -20, 0, 30)
+status.Position = UDim2.fromOffset(10, 212)
+status.BackgroundTransparency = 1
+status.Text = "Готов"
+status.TextColor3 = Color3.fromRGB(170, 170, 180)
+status.TextXAlignment = Enum.TextXAlignment.Left
+status.TextWrapped = true
+status.Font = Enum.Font.Gotham
+status.TextSize = 12
+status.Parent = frame
+
+local function set_status(text) status.Text = text end
+
+-- ===== логика кнопок =====
+
+apply_btn.MouseButton1Click:Connect(function()
+    local char = local_player.Character
+    if not char then set_status("Персонаж не загружен") return end
+    local ids = parse_ids(box.Text)
+    if #ids == 0 then set_status("ID не найдены") return end
+    applied_ids = ids
+    set_status("Загрузка...")
+    task.spawn(apply_all, char, set_status)
+end)
+
+clear_btn.MouseButton1Click:Connect(function()
+    applied_ids = {}
+    clear_applied()
+    set_status("Снято")
+end)
+
+local_player.CharacterAdded:Connect(function(char)
+    if #applied_ids == 0 then return end
+    char:WaitForChild("Humanoid")
+    task.wait(1.5)
+    apply_all(char, set_status)
+end)
+
+-- ===== перетаскивание и скрытие =====
+
+do
+    local dragging, drag_start, start_pos
+    title.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1
+            or input.UserInputType == Enum.UserInputType.Touch then
+            dragging, drag_start, start_pos = true, input.Position, frame.Position
+            input.Changed:Connect(function()
+                if input.UserInputState == Enum.UserInputState.End then dragging = false end
+            end)
+        end
+    end)
+    UserInputService.InputChanged:Connect(function(input)
+        if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement
+            or input.UserInputType == Enum.UserInputType.Touch) then
+            local d = input.Position - drag_start
+            frame.Position = UDim2.new(start_pos.X.Scale, start_pos.X.Offset + d.X,
+                                       start_pos.Y.Scale, start_pos.Y.Offset + d.Y)
+        end
+    end)
+end
+
+UserInputService.InputBegan:Connect(function(input, processed)
+    if processed then return end
+    if input.KeyCode == TOGGLE_KEY then frame.Visible = not frame.Visible end
+end)
