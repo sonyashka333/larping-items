@@ -1,17 +1,21 @@
--- Roblox | Luau | executor (client-side) | Avatar try-on GUI v2 (ручной weld аксессуаров)
--- Требуется: game:GetObjects
+-- Roblox | Luau | executor (client-side) | Avatar try-on GUI v3: вкладки "Одеть скин" / "Одеть аксессуар"
+-- Требуется: game:GetObjects (вкладка аксессуаров), Players:GetHumanoidDescriptionFromUserId (вкладка скина)
 
 local Players = game:GetService("Players")
 local UserInputService = game:GetService("UserInputService")
 local local_player = Players.LocalPlayer
 
 local CLOTHING_CLASSES = { "Shirt", "Pants", "ShirtGraphic" }
+local STRIP_CLASSES = { "Accoutrement", "Shirt", "Pants", "ShirtGraphic", "BodyColors" }
 local TOGGLE_KEY = Enum.KeyCode.RightControl
 
-local applied_ids = {}
-local applied_instances = {}
+local applied_ids = {}        -- ID со вкладки аксессуаров
+local applied_instances = {}  -- надетые инстансы со вкладки аксессуаров
+local current_skin_id = nil   -- UserId выбранного скина (nil = не выбран)
+local skin_method = "description" -- "description" | "clone"
+local busy = false
 
--- ===== загрузка и разбор ассета =====
+-- ===== аксессуары: загрузка и разбор ассета =====
 
 local function load_asset(id)
     local ok, objs = pcall(function()
@@ -102,7 +106,7 @@ local function attach_accessory(char, acc)
     return true
 end
 
--- ===== применение к персонажу =====
+-- ===== вкладка аксессуаров: применение =====
 
 local function wear(char, id)
     local hum = char:FindFirstChildOfClass("Humanoid")
@@ -140,16 +144,117 @@ local function clear_applied()
     table.clear(applied_instances)
 end
 
-local function apply_all(char, set_status)
+-- возвращает: надето, ошибок, последняя ошибка
+local function apply_all(char)
     clear_applied()
     local okc, failc, last_err = 0, 0, nil
     for _, id in ipairs(applied_ids) do
         local ok, err = wear(char, id)
         if ok then okc += 1 else failc += 1; last_err = err end
     end
-    if set_status then
-        set_status(("Надето: %d, ошибок: %d%s"):format(okc, failc, last_err and (" | " .. last_err) or ""))
+    return okc, failc, last_err
+end
+
+-- ===== вкладка скина =====
+
+local function resolve_user_id(text)
+    text = text:match("^%s*(.-)%s*$")
+    if text == "" then return nil, "пустой ввод" end
+
+    local from_url = text:match("users/(%d+)")
+    if from_url then return tonumber(from_url) end
+    if text:match("^%d+$") then return tonumber(text) end
+
+    local lower = text:lower()
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p.Name:lower() == lower or p.DisplayName:lower() == lower then
+            return p.UserId
+        end
     end
+
+    local ok, id = pcall(function() return Players:GetUserIdFromNameAsync(text) end)
+    if ok and id then return id end
+    return nil, "игрок не найден: " .. text
+end
+
+local function find_player_by_user_id(user_id)
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p.UserId == user_id then return p end
+    end
+    return nil
+end
+
+-- метод 1: HumanoidDescription (работает и для игроков не на сервере)
+local function apply_skin_description(char, user_id)
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    if not hum then return false, "нет Humanoid" end
+
+    local ok, desc = pcall(function()
+        return Players:GetHumanoidDescriptionFromUserId(user_id)
+    end)
+    if not ok or not desc then
+        return false, "не получил описание: " .. tostring(desc)
+    end
+
+    local ok2, err = pcall(function() hum:ApplyDescription(desc) end)
+    if not ok2 then return false, "ApplyDescription: " .. tostring(err) end
+    return true
+end
+
+-- метод 2: копия с живого персонажа (одежда, аксессуары, цвета тела, лицо; формы тела и размеры не копируются)
+local function apply_skin_clone(char, user_id)
+    local player = find_player_by_user_id(user_id)
+    if not player then return false, "игрока нет на сервере" end
+    local src = player.Character
+    if not src then return false, "у игрока нет персонажа" end
+
+    for _, child in ipairs(char:GetChildren()) do
+        for _, class_name in ipairs(STRIP_CLASSES) do
+            if child:IsA(class_name) then
+                pcall(function() child:Destroy() end)
+                break
+            end
+        end
+    end
+
+    local copied = 0
+    for _, child in ipairs(src:GetChildren()) do
+        if child:IsA("Accoutrement") then
+            local c = child:Clone()
+            if c then
+                local ok = attach_accessory(char, c)
+                if ok then copied += 1 else c:Destroy() end
+            end
+        elseif child:IsA("Shirt") or child:IsA("Pants")
+            or child:IsA("ShirtGraphic") or child:IsA("BodyColors") then
+            local c = child:Clone()
+            if c then
+                c.Parent = char
+                copied += 1
+            end
+        end
+    end
+
+    local my_head, src_head = char:FindFirstChild("Head"), src:FindFirstChild("Head")
+    if my_head and src_head then
+        local my_face = my_head:FindFirstChildOfClass("Decal")
+        local src_face = src_head:FindFirstChildOfClass("Decal")
+        if my_face and src_face then my_face.Texture = src_face.Texture end
+    end
+
+    if copied == 0 then return false, "нечего копировать (не Archivable?)" end
+    return true
+end
+
+local function apply_skin(char, user_id)
+    if skin_method == "clone" then
+        return apply_skin_clone(char, user_id)
+    end
+    local ok, err = apply_skin_description(char, user_id)
+    if ok then return true end
+    local ok2, err2 = apply_skin_clone(char, user_id)
+    if ok2 then return true, "Description не прошёл, применён клон (" .. tostring(err) .. ")" end
+    return false, tostring(err) .. " | клон: " .. tostring(err2)
 end
 
 -- ===== GUI =====
@@ -174,8 +279,8 @@ end
 if not parented then gui.Parent = local_player:WaitForChild("PlayerGui") end
 
 local frame = Instance.new("Frame")
-frame.Size = UDim2.fromOffset(340, 250)
-frame.Position = UDim2.new(0.5, -170, 0.5, -125)
+frame.Size = UDim2.fromOffset(360, 340)
+frame.Position = UDim2.new(0.5, -180, 0.5, -170)
 frame.BackgroundColor3 = Color3.fromRGB(28, 28, 34)
 frame.BorderSizePixel = 0
 frame.Parent = gui
@@ -193,9 +298,131 @@ title.TextSize = 14
 title.Parent = frame
 Instance.new("UICorner", title).CornerRadius = UDim.new(0, 8)
 
+local COLOR_TAB_ON = Color3.fromRGB(70, 90, 160)
+local COLOR_TAB_OFF = Color3.fromRGB(45, 45, 56)
+
+local function make_button(btn_parent, text, x_scale, x_off, y, w_scale, w_off, h, color)
+    local b = Instance.new("TextButton")
+    b.Size = UDim2.new(w_scale, w_off, 0, h)
+    b.Position = UDim2.new(x_scale, x_off, 0, y)
+    b.BackgroundColor3 = color
+    b.BorderSizePixel = 0
+    b.Text = text
+    b.TextColor3 = Color3.new(1, 1, 1)
+    b.Font = Enum.Font.GothamBold
+    b.TextSize = 14
+    b.Parent = btn_parent
+    Instance.new("UICorner", b).CornerRadius = UDim.new(0, 6)
+    return b
+end
+
+local tab_skin_btn = make_button(frame, "Одеть скин", 0, 0, 30, 0.5, 0, 28, COLOR_TAB_ON)
+local tab_acc_btn = make_button(frame, "Одеть аксессуар", 0.5, 0, 30, 0.5, 0, 28, COLOR_TAB_OFF)
+
+local function make_page()
+    local p = Instance.new("Frame")
+    p.Size = UDim2.new(1, 0, 0, 240)
+    p.Position = UDim2.fromOffset(0, 60)
+    p.BackgroundTransparency = 1
+    p.Parent = frame
+    return p
+end
+
+local page_skin = make_page()
+local page_acc = make_page()
+page_acc.Visible = false
+
+local status = Instance.new("TextLabel")
+status.Size = UDim2.new(1, -20, 0, 32)
+status.Position = UDim2.fromOffset(10, 304)
+status.BackgroundTransparency = 1
+status.Text = "Готов"
+status.TextColor3 = Color3.fromRGB(170, 170, 180)
+status.TextXAlignment = Enum.TextXAlignment.Left
+status.TextWrapped = true
+status.Font = Enum.Font.Gotham
+status.TextSize = 12
+status.Parent = frame
+
+local function set_status(text) status.Text = text end
+
+local function show_tab(name)
+    local skin_on = name == "skin"
+    page_skin.Visible = skin_on
+    page_acc.Visible = not skin_on
+    tab_skin_btn.BackgroundColor3 = skin_on and COLOR_TAB_ON or COLOR_TAB_OFF
+    tab_acc_btn.BackgroundColor3 = skin_on and COLOR_TAB_OFF or COLOR_TAB_ON
+end
+
+tab_skin_btn.MouseButton1Click:Connect(function() show_tab("skin") end)
+tab_acc_btn.MouseButton1Click:Connect(function() show_tab("acc") end)
+
+-- ===== страница: скин =====
+
+local user_box = Instance.new("TextBox")
+user_box.Size = UDim2.new(1, -20, 0, 30)
+user_box.Position = UDim2.fromOffset(10, 6)
+user_box.BackgroundColor3 = Color3.fromRGB(20, 20, 26)
+user_box.BorderSizePixel = 0
+user_box.ClearTextOnFocus = false
+user_box.TextXAlignment = Enum.TextXAlignment.Left
+user_box.PlaceholderText = "Ник или UserId (или выбери из списка)"
+user_box.Text = ""
+user_box.TextColor3 = Color3.fromRGB(235, 235, 240)
+user_box.PlaceholderColor3 = Color3.fromRGB(120, 120, 130)
+user_box.Font = Enum.Font.Code
+user_box.TextSize = 14
+user_box.Parent = page_skin
+Instance.new("UICorner", user_box).CornerRadius = UDim.new(0, 6)
+
+local player_list = Instance.new("ScrollingFrame")
+player_list.Size = UDim2.new(1, -20, 0, 118)
+player_list.Position = UDim2.fromOffset(10, 42)
+player_list.BackgroundColor3 = Color3.fromRGB(20, 20, 26)
+player_list.BorderSizePixel = 0
+player_list.ScrollBarThickness = 4
+player_list.AutomaticCanvasSize = Enum.AutomaticSize.Y
+player_list.CanvasSize = UDim2.new()
+player_list.Parent = page_skin
+Instance.new("UICorner", player_list).CornerRadius = UDim.new(0, 6)
+local list_layout = Instance.new("UIListLayout", player_list)
+list_layout.Padding = UDim.new(0, 2)
+
+local function refresh_player_list()
+    for _, c in ipairs(player_list:GetChildren()) do
+        if c:IsA("TextButton") then c:Destroy() end
+    end
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p ~= local_player then
+            local b = Instance.new("TextButton")
+            b.Size = UDim2.new(1, -6, 0, 24)
+            b.BackgroundColor3 = Color3.fromRGB(38, 38, 48)
+            b.BorderSizePixel = 0
+            b.Text = ("%s (@%s)"):format(p.DisplayName, p.Name)
+            b.TextColor3 = Color3.fromRGB(220, 220, 228)
+            b.TextXAlignment = Enum.TextXAlignment.Left
+            b.Font = Enum.Font.Gotham
+            b.TextSize = 12
+            b.Parent = player_list
+            b.MouseButton1Click:Connect(function() user_box.Text = p.Name end)
+        end
+    end
+end
+
+refresh_player_list()
+Players.PlayerAdded:Connect(refresh_player_list)
+Players.PlayerRemoving:Connect(function() task.defer(refresh_player_list) end)
+
+local skin_btn = make_button(page_skin, "Одеть скин", 0, 10, 168, 0.5, -15, 34, Color3.fromRGB(60, 140, 90))
+local restore_btn = make_button(page_skin, "Вернуть мой", 0.5, 5, 168, 0.5, -15, 34, Color3.fromRGB(150, 70, 70))
+local method_btn = make_button(page_skin, "Метод: HumanoidDescription", 0, 10, 208, 1, -20, 26, Color3.fromRGB(55, 55, 70))
+method_btn.TextSize = 12
+
+-- ===== страница: аксессуары =====
+
 local box = Instance.new("TextBox")
-box.Size = UDim2.new(1, -20, 0, 120)
-box.Position = UDim2.fromOffset(10, 40)
+box.Size = UDim2.new(1, -20, 0, 150)
+box.Position = UDim2.fromOffset(10, 6)
 box.BackgroundColor3 = Color3.fromRGB(20, 20, 26)
 box.BorderSizePixel = 0
 box.ClearTextOnFocus = false
@@ -209,64 +436,107 @@ box.TextColor3 = Color3.fromRGB(235, 235, 240)
 box.PlaceholderColor3 = Color3.fromRGB(120, 120, 130)
 box.Font = Enum.Font.Code
 box.TextSize = 14
-box.Parent = frame
+box.Parent = page_acc
 Instance.new("UICorner", box).CornerRadius = UDim.new(0, 6)
 
-local function make_button(text, x_scale, x_off, color)
-    local b = Instance.new("TextButton")
-    b.Size = UDim2.new(0.5, -15, 0, 34)
-    b.Position = UDim2.new(x_scale, x_off, 0, 170)
-    b.BackgroundColor3 = color
-    b.BorderSizePixel = 0
-    b.Text = text
-    b.TextColor3 = Color3.new(1, 1, 1)
-    b.Font = Enum.Font.GothamBold
-    b.TextSize = 14
-    b.Parent = frame
-    Instance.new("UICorner", b).CornerRadius = UDim.new(0, 6)
-    return b
-end
-
-local apply_btn = make_button("Применить", 0, 10, Color3.fromRGB(60, 140, 90))
-local clear_btn = make_button("Снять всё", 0.5, 5, Color3.fromRGB(150, 70, 70))
-
-local status = Instance.new("TextLabel")
-status.Size = UDim2.new(1, -20, 0, 30)
-status.Position = UDim2.fromOffset(10, 212)
-status.BackgroundTransparency = 1
-status.Text = "Готов"
-status.TextColor3 = Color3.fromRGB(170, 170, 180)
-status.TextXAlignment = Enum.TextXAlignment.Left
-status.TextWrapped = true
-status.Font = Enum.Font.Gotham
-status.TextSize = 12
-status.Parent = frame
-
-local function set_status(text) status.Text = text end
+local apply_btn = make_button(page_acc, "Применить", 0, 10, 164, 0.5, -15, 34, Color3.fromRGB(60, 140, 90))
+local clear_btn = make_button(page_acc, "Снять всё", 0.5, 5, 164, 0.5, -15, 34, Color3.fromRGB(150, 70, 70))
 
 -- ===== логика кнопок =====
 
+local function format_acc_result(okc, failc, last_err)
+    return ("Аксессуары надето: %d, ошибок: %d%s"):format(okc, failc, last_err and (" | " .. last_err) or "")
+end
+
+skin_btn.MouseButton1Click:Connect(function()
+    if busy then set_status("Занято, подожди") return end
+    local char = local_player.Character
+    if not char then set_status("Персонаж не загружен") return end
+    local user_id, rerr = resolve_user_id(user_box.Text)
+    if not user_id then set_status(rerr) return end
+
+    busy = true
+    set_status("Применяю скин...")
+    task.spawn(function()
+        local ok, err = apply_skin(char, user_id)
+        if ok then current_skin_id = user_id end
+        local msg = ok and ("Скин " .. user_id .. " надет") or ("Ошибка: " .. tostring(err))
+        if ok and err then msg = msg .. " | " .. err end
+        if #applied_ids > 0 then
+            msg = msg .. " | " .. format_acc_result(apply_all(char))
+        end
+        set_status(msg)
+        busy = false
+    end)
+end)
+
+restore_btn.MouseButton1Click:Connect(function()
+    if busy then set_status("Занято, подожди") return end
+    local char = local_player.Character
+    if not char then set_status("Персонаж не загружен") return end
+
+    busy = true
+    set_status("Возвращаю свой скин...")
+    task.spawn(function()
+        current_skin_id = nil
+        local ok, err = apply_skin_description(char, local_player.UserId)
+        local msg = ok and "Свой скин возвращён" or ("Ошибка: " .. tostring(err))
+        if #applied_ids > 0 then
+            msg = msg .. " | " .. format_acc_result(apply_all(char))
+        end
+        set_status(msg)
+        busy = false
+    end)
+end)
+
+method_btn.MouseButton1Click:Connect(function()
+    if skin_method == "description" then
+        skin_method = "clone"
+        method_btn.Text = "Метод: клон с живого персонажа"
+    else
+        skin_method = "description"
+        method_btn.Text = "Метод: HumanoidDescription"
+    end
+end)
+
 apply_btn.MouseButton1Click:Connect(function()
+    if busy then set_status("Занято, подожди") return end
     local char = local_player.Character
     if not char then set_status("Персонаж не загружен") return end
     local ids = parse_ids(box.Text)
     if #ids == 0 then set_status("ID не найдены") return end
     applied_ids = ids
+
+    busy = true
     set_status("Загрузка...")
-    task.spawn(apply_all, char, set_status)
+    task.spawn(function()
+        set_status(format_acc_result(apply_all(char)))
+        busy = false
+    end)
 end)
 
 clear_btn.MouseButton1Click:Connect(function()
     applied_ids = {}
     clear_applied()
-    set_status("Снято")
+    set_status("Аксессуары сняты")
 end)
 
 local_player.CharacterAdded:Connect(function(char)
-    if #applied_ids == 0 then return end
+    if current_skin_id == nil and #applied_ids == 0 then return end
     char:WaitForChild("Humanoid")
     task.wait(1.5)
-    apply_all(char, set_status)
+    if busy then return end
+    busy = true
+    local msg = {}
+    if current_skin_id then
+        local ok, err = apply_skin(char, current_skin_id)
+        msg[#msg + 1] = ok and "Скин восстановлен" or ("Скин: " .. tostring(err))
+    end
+    if #applied_ids > 0 then
+        msg[#msg + 1] = format_acc_result(apply_all(char))
+    end
+    set_status(table.concat(msg, " | "))
+    busy = false
 end)
 
 -- ===== перетаскивание и скрытие =====
