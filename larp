@@ -1,5 +1,5 @@
 -- Roblox | Luau | executor (client-side) | Avatar try-on GUI v3: вкладки "Одеть скин" / "Одеть аксессуар"
--- Требуется: game:GetObjects (вкладка аксессуаров), Players:GetHumanoidDescriptionFromUserId (вкладка скина)
+-- Требуется: game:GetObjects, http-функция инжектора (request / http_request / syn.request) для скина по нику
 
 local Players = game:GetService("Players")
 local UserInputService = game:GetService("UserInputService")
@@ -12,7 +12,7 @@ local TOGGLE_KEY = Enum.KeyCode.RightControl
 local applied_ids = {}        -- ID со вкладки аксессуаров
 local applied_instances = {}  -- надетые инстансы со вкладки аксессуаров
 local current_skin_id = nil   -- UserId выбранного скина (nil = не выбран)
-local skin_method = "api" -- "api" | "description" | "clone"
+local skin_method = "api" -- "api" | "clone"
 local skin_instances = {}   -- инстансы, надетые методом "api"
 local busy = false
 
@@ -251,22 +251,7 @@ local function find_player_by_user_id(user_id)
     return nil
 end
 
--- метод 1: HumanoidDescription (работает и для игроков не на сервере)
-local function apply_skin_description(char, user_id)
-    local hum = char:FindFirstChildOfClass("Humanoid")
-    if not hum then return false, "нет Humanoid" end
-
-    local ok, desc = pcall(function()
-        return Players:GetHumanoidDescriptionFromUserId(user_id)
-    end)
-    if not ok or not desc then
-        return false, "не получил описание: " .. tostring(desc)
-    end
-
-    local ok2, err = pcall(function() hum:ApplyDescription(desc) end)
-    if not ok2 then return false, "ApplyDescription: " .. tostring(err) end
-    return true
-end
+-- HumanoidDescription:ApplyDescription убран: Roblox разрешает его только серверу, на клиенте он всегда падает
 
 -- метод 2: копия с живого персонажа (одежда, аксессуары, цвета тела, лицо; формы тела и размеры не копируются)
 local function apply_skin_clone(char, user_id)
@@ -379,10 +364,9 @@ end
 
 local skin_methods = {
     api = apply_skin_api,
-    description = apply_skin_description,
     clone = apply_skin_clone,
 }
-local METHOD_ORDER = { "api", "description", "clone" }
+local METHOD_ORDER = { "api", "clone" }
 
 -- пробует выбранный метод, затем остальные по очереди
 local function apply_skin(char, user_id)
@@ -643,7 +627,6 @@ end)
 
 local METHOD_LABELS = {
     api = "Метод: API (список вещей игрока)",
-    description = "Метод: HumanoidDescription",
     clone = "Метод: клон с живого персонажа",
 }
 
